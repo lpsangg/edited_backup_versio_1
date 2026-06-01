@@ -154,6 +154,8 @@ export default function Page() {
   const [browserMode, setBrowserMode] = useState<'file' | 'dir'>('file');
   const [isLoadingDir, setIsLoadingDir] = useState(false);
   const [activeBgVideoIdxForBrowse, setActiveBgVideoIdxForBrowse] = useState<number | null>(null);
+  const [replaceOverlayImageId, setReplaceOverlayImageId] = useState<string | null>(null);
+  const [replaceOverlayImageIdx, setReplaceOverlayImageIdx] = useState<number | null>(null);
 
   // Expanded dynamic states for dual-panel Windows explorer
   const [browserDrives, setBrowserDrives] = useState<{ name: string; path: string }[]>([]);
@@ -897,36 +899,77 @@ export default function Page() {
       });
     } else if (browserField === 'overlayImages') {
       const currentImages = config.media.overlayImages || [];
-      const updatedImages = currentImages.includes(path) ? currentImages : [...currentImages, path];
       
-      const newId = `overlay_${Math.random().toString(36).substring(2, 9)}`;
-      const newItem = {
-        id: newId,
-        imagePath: path,
-        enabled: true,
-        width: 400,
-        height: 300,
-        lockAspectRatio: true,
-        x: 960,
-        y: 540,
-        rotation: 0,
-        opacity: 0.9,
-        maskShape: 'circle' as const,
-        inset: 10,
-        feather: 0,
-        bounceEnabled: false
-      };
-      
-      const currentItems = config.imageOverlay.items || [];
-      setConfig({
-        ...config,
-        media: { ...config.media, overlayImages: updatedImages },
-        imageOverlay: {
-          ...config.imageOverlay,
-          items: [...currentItems, newItem]
+      if (replaceOverlayImageId !== null) {
+        const oldItem = (config.imageOverlay.items || []).find(it => it.id === replaceOverlayImageId);
+        if (oldItem) {
+          const oldPath = oldItem.imagePath;
+          const updatedItems = (config.imageOverlay.items || []).map(it =>
+            it.id === replaceOverlayImageId ? { ...it, imagePath: path } : it
+          );
+          const updatedImages = currentImages.map(img =>
+            img === oldPath ? path : img
+          );
+          setConfig({
+            ...config,
+            media: { ...config.media, overlayImages: updatedImages },
+            imageOverlay: {
+              ...config.imageOverlay,
+              items: updatedItems
+            }
+          });
         }
-      });
-      setSelectedOverlayItemId(newId);
+        setReplaceOverlayImageId(null);
+      } else if (replaceOverlayImageIdx !== null) {
+        const updatedImages = [...currentImages];
+        if (replaceOverlayImageIdx < updatedImages.length) {
+          const oldPath = updatedImages[replaceOverlayImageIdx];
+          updatedImages[replaceOverlayImageIdx] = path;
+          
+          const updatedItems = (config.imageOverlay.items || []).map(it =>
+            it.imagePath === oldPath ? { ...it, imagePath: path } : it
+          );
+          setConfig({
+            ...config,
+            media: { ...config.media, overlayImages: updatedImages },
+            imageOverlay: {
+              ...config.imageOverlay,
+              items: updatedItems
+            }
+          });
+        }
+        setReplaceOverlayImageIdx(null);
+      } else {
+        const updatedImages = currentImages.includes(path) ? currentImages : [...currentImages, path];
+        const newId = `overlay_${Math.random().toString(36).substring(2, 9)}`;
+        const newItem = {
+          id: newId,
+          imagePath: path,
+          enabled: true,
+          width: 400,
+          height: 300,
+          lockAspectRatio: true,
+          x: 960,
+          y: 540,
+          rotation: 0,
+          opacity: 0.9,
+          maskShape: 'circle' as const,
+          inset: 10,
+          feather: 0,
+          bounceEnabled: false
+        };
+        
+        const currentItems = config.imageOverlay.items || [];
+        setConfig({
+          ...config,
+          media: { ...config.media, overlayImages: updatedImages },
+          imageOverlay: {
+            ...config.imageOverlay,
+            items: [...currentItems, newItem]
+          }
+        });
+        setSelectedOverlayItemId(newId);
+      }
     } else if (browserField === 'subtitleFile') {
       setConfig({
         ...config,
@@ -3647,6 +3690,34 @@ export default function Page() {
                           </span>
                           <button
                             onClick={() => {
+                              setReplaceOverlayImageIdx(idx);
+                              setReplaceOverlayImageId(null);
+                              openPathBrowser('overlayImages', 'file');
+                            }}
+                            style={{
+                              background: 'rgba(56, 189, 248, 0.1)',
+                              border: 'none',
+                              color: '#38bdf8',
+                              borderRadius: '4px',
+                              padding: '2px 8px',
+                              cursor: 'pointer',
+                              fontWeight: '700',
+                              fontSize: '11px',
+                              transition: 'all 150ms ease'
+                            }}
+                            onMouseEnter={(e) => {
+                              e.currentTarget.style.background = '#38bdf8';
+                              e.currentTarget.style.color = '#ffffff';
+                            }}
+                            onMouseLeave={(e) => {
+                              e.currentTarget.style.background = 'rgba(56, 189, 248, 0.1)';
+                              e.currentTarget.style.color = '#38bdf8';
+                            }}
+                          >
+                            Thay thế
+                          </button>
+                          <button
+                            onClick={() => {
                               const updated = config.media.overlayImages.filter((_, i) => i !== idx);
                               setConfig({
                                 ...config,
@@ -4620,6 +4691,34 @@ export default function Page() {
                                   <div style={{ display: 'flex', gap: '6px' }} onClick={(e) => e.stopPropagation()}>
                                     <button
                                       onClick={() => {
+                                        setReplaceOverlayImageId(item.id);
+                                        setReplaceOverlayImageIdx(null);
+                                        openPathBrowser('overlayImages', 'file');
+                                      }}
+                                      style={{
+                                        background: 'rgba(56, 189, 248, 0.15)',
+                                        border: 'none',
+                                        color: '#38bdf8',
+                                        borderRadius: '4px',
+                                        padding: '2px 6px',
+                                        cursor: 'pointer',
+                                        fontSize: '11px',
+                                        fontWeight: 'bold',
+                                        transition: 'all 150ms ease'
+                                      }}
+                                      onMouseEnter={(e) => {
+                                        e.currentTarget.style.background = '#38bdf8';
+                                        e.currentTarget.style.color = '#ffffff';
+                                      }}
+                                      onMouseLeave={(e) => {
+                                        e.currentTarget.style.background = 'rgba(56, 189, 248, 0.15)';
+                                        e.currentTarget.style.color = '#38bdf8';
+                                      }}
+                                    >
+                                      Thay thế
+                                    </button>
+                                    <button
+                                      onClick={() => {
                                         const updated = (config.imageOverlay.items || []).filter(it => it.id !== item.id);
                                         setConfig({
                                           ...config,
@@ -4637,7 +4736,16 @@ export default function Page() {
                                         padding: '2px 6px',
                                         cursor: 'pointer',
                                         fontSize: '11px',
-                                        fontWeight: 'bold'
+                                        fontWeight: 'bold',
+                                        transition: 'all 150ms ease'
+                                      }}
+                                      onMouseEnter={(e) => {
+                                        e.currentTarget.style.background = '#ef4444';
+                                        e.currentTarget.style.color = '#ffffff';
+                                      }}
+                                      onMouseLeave={(e) => {
+                                        e.currentTarget.style.background = 'rgba(239, 68, 68, 0.15)';
+                                        e.currentTarget.style.color = '#ef4444';
                                       }}
                                     >
                                       Xóa

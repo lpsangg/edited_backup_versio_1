@@ -74,6 +74,15 @@ export async function GET(req: NextRequest) {
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
 
+    // Natural sort: directories first, then files sorted naturally
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    items.sort((a, b) => {
+      if (a.type !== b.type) {
+        return a.type === 'dir' ? -1 : 1;
+      }
+      return collator.compare(a.name, b.name);
+    });
+
     return NextResponse.json({
       success: true,
       currentPath: path.resolve(targetPath),

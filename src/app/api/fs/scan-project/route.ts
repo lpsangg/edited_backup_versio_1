@@ -57,6 +57,8 @@ export async function GET(req: NextRequest) {
       if (!dir || !fs.existsSync(dir)) return [];
       try {
         const fileNames = fs.readdirSync(dir);
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        fileNames.sort(collator.compare);
         return fileNames
           .filter(name => {
             const ext = path.extname(name).toLowerCase();

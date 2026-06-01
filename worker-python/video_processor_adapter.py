@@ -10,6 +10,57 @@ import threading
 from typing import Callable, List
 from PIL import Image, ImageDraw, ImageFilter, ImageColor, ImageOps
 from job_schema import RenderConfig
+import multiprocessing
+
+# ============================================================
+# Pool worker globals and functions for multiprocessing.Pool
+# Bypass Python GIL for true parallel CPU-bound Pillow rendering
+# ============================================================
+_pool_overlays = None
+_pool_config = None
+_pool_amplitudes = None
+_pool_active_by_frame = None
+_pool_bounce_scales = None
+_pool_overlay_cache = None
+_pool_wave_dims = None
+
+def _init_waveform_worker(overlay_serialized, config_dict, amplitudes, active_by_frame, bounce_scales, wave_dims):
+    """Initializer for each worker process. Called once per process to deserialize shared data."""
+    global _pool_overlays, _pool_config, _pool_amplitudes, _pool_active_by_frame
+    global _pool_bounce_scales, _pool_overlay_cache, _pool_wave_dims
+    
+    _pool_config = RenderConfig(**config_dict)
+    _pool_amplitudes = amplitudes
+    _pool_active_by_frame = active_by_frame
+    _pool_bounce_scales = bounce_scales
+    _pool_overlay_cache = {}  # Per-process cache for geometry and resized images
+    _pool_wave_dims = wave_dims
+    
+    # Reconstruct PIL Images from serialized bytes
+    if isinstance(overlay_serialized, dict):
+        _pool_overlays = {}
+        for key, (img_bytes, img_size, img_mode) in overlay_serialized.items():
+            _pool_overlays[key] = Image.frombytes(img_mode, img_size, img_bytes)
+    elif isinstance(overlay_serialized, list) and overlay_serialized:
+        _pool_overlays = []
+        for img_bytes, img_size, img_mode in overlay_serialized:
+            _pool_overlays.append(Image.frombytes(img_mode, img_size, img_bytes))
+    else:
+        _pool_overlays = overlay_serialized
+
+def _draw_frame_in_pool(frame_idx):
+    """Worker function called for each frame. Uses process-local globals set by initializer."""
+    global _pool_overlays, _pool_config, _pool_amplitudes, _pool_active_by_frame
+    global _pool_bounce_scales, _pool_overlay_cache, _pool_wave_dims
+    
+    wave_w, wave_h = _pool_wave_dims
+    return draw_waveform_frame(
+        wave_w, wave_h, _pool_amplitudes, frame_idx, _pool_config,
+        overlay_img_objs=_pool_overlays,
+        active_overlay_by_frame=_pool_active_by_frame,
+        bounce_scales=_pool_bounce_scales,
+        overlay_cache=_pool_overlay_cache
+    )
 
 # Helper to load monospace / standard fonts on Windows
 def safe_load_font(font_name="consola.ttf", size=24) -> ImageDraw.ImageDraw.font:
@@ -1048,7 +1099,8 @@ def draw_camera_overlay(width: int, height: int, config: RenderConfig, temp_dir:
 # Draw single waveform frame
 def draw_waveform_frame(
     width: int, height: int, amplitudes: List[int], frame_idx: int, config: RenderConfig,
-    overlay_img_objs=None, active_overlay_by_frame=None, bounce_scales=None
+    overlay_img_objs=None, active_overlay_by_frame=None, bounce_scales=None,
+    overlay_cache=None
 ) -> bytes:
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -1105,17 +1157,33 @@ def draw_waveform_frame(
                         current_amp = amplitudes[frame_idx]
                         bounce_scale = 1.0 + 0.15 * min(1.0, current_amp / scale_max)
                         
-                new_w = max(1, int(w * bounce_scale))
-                new_h = max(1, int(h * bounce_scale))
-                
-                # Crop and resize dynamically to preserve aspect ratio without stretching
-                resized_img = ImageOps.fit(active_img, (new_w, new_h), Image.Resampling.BILINEAR)
-                
-                # Rotate image
-                if item.rotation != 0:
-                    resized_img = resized_img.rotate(-item.rotation, resample=Image.Resampling.BICUBIC, expand=True)
-                    new_w, new_h = resized_img.size
+                # Use cached image if available
+                resized_img = None
+                if overlay_cache is not None:
+                    rounded_bounce = round(bounce_scale, 2)
+                    cache_key = (item.id, rounded_bounce)
+                    resized_img = overlay_cache.get(cache_key)
                     
+                if resized_img is None:
+                    new_w = max(1, int(w * bounce_scale))
+                    new_h = max(1, int(h * bounce_scale))
+                    
+                    if new_w == active_img.width and new_h == active_img.height:
+                        resized_img = active_img
+                    else:
+                        if abs((new_w / new_h) - (active_img.width / active_img.height)) < 0.01:
+                            resized_img = active_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                        else:
+                            resized_img = ImageOps.fit(active_img, (new_w, new_h), Image.Resampling.BILINEAR)
+                    
+                    # Rotate image
+                    if item.rotation != 0:
+                        resized_img = resized_img.rotate(-item.rotation, resample=Image.Resampling.BICUBIC, expand=True)
+                    
+                    if overlay_cache is not None:
+                        overlay_cache[cache_key] = resized_img
+                
+                new_w, new_h = resized_img.size
                 # Scale center coordinates
                 px = int(item.x * scale_x) - new_w // 2
                 py = int(item.y * scale_y) - new_h // 2
@@ -1149,17 +1217,33 @@ def draw_waveform_frame(
                 current_amp = amplitudes[frame_idx]
                 bounce_scale = 1.0 + 0.15 * min(1.0, current_amp / scale_max)
             
-        new_w = max(1, int(w * bounce_scale))
-        new_h = max(1, int(h * bounce_scale))
-        
-        # Crop and scale dynamically in RAM using BILINEAR for high-speed rendering
-        resized_img = ImageOps.fit(active_img, (new_w, new_h), Image.Resampling.BILINEAR)
-        
-        # Rotate image if rotation is set
-        if img_cfg.rotation != 0:
-            resized_img = resized_img.rotate(-img_cfg.rotation, resample=Image.Resampling.BICUBIC, expand=True)
-            new_w, new_h = resized_img.size
+        # Use cached image if available
+        resized_img = None
+        if overlay_cache is not None:
+            rounded_bounce = round(bounce_scale, 2)
+            cache_key = (f"cycle_{img_idx}", rounded_bounce)
+            resized_img = overlay_cache.get(cache_key)
             
+        if resized_img is None:
+            new_w = max(1, int(w * bounce_scale))
+            new_h = max(1, int(h * bounce_scale))
+            
+            if new_w == active_img.width and new_h == active_img.height:
+                resized_img = active_img
+            else:
+                if abs((new_w / new_h) - (active_img.width / active_img.height)) < 0.01:
+                    resized_img = active_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                else:
+                    resized_img = ImageOps.fit(active_img, (new_w, new_h), Image.Resampling.BILINEAR)
+            
+            # Rotate image if rotation is set
+            if img_cfg.rotation != 0:
+                resized_img = resized_img.rotate(-img_cfg.rotation, resample=Image.Resampling.BICUBIC, expand=True)
+            
+            if overlay_cache is not None:
+                overlay_cache[cache_key] = resized_img
+        
+        new_w, new_h = resized_img.size
         # Scale center coordinates
         px = int(img_cfg.x * scale_x) - new_w // 2
         py = int(img_cfg.y * scale_y) - new_h // 2
@@ -1175,28 +1259,24 @@ def draw_waveform_frame(
         # Use nonlocal to allow safe reassignment of the outer 'draw' object when SSAA is enabled
         nonlocal draw
         
-        # Performance Mode: Set sf = 1.0 (Direct Drawing) for lightning-fast rendering (10x-15x speedup)
-        # We draw directly on the main canvas with zero RAM/resize/composite overhead.
+        # Performance Mode: Direct Drawing on main canvas (no SSAA overhead)
         sf = 1.0
-        if sf == 1.0:
-            super_img = img
-        else:
-            super_w, super_h = int(width * sf), int(height * sf)
-            super_img = Image.new("RGBA", (super_w, super_h), (0, 0, 0, 0))
-            draw = ImageDraw.Draw(super_img)
+        super_img = img
         
-        # Scale all geometrical parameters by the scale factor
+        # Resolution scale: map config coordinates (designed for output resolution) to actual canvas dimensions
+        # This enables half-resolution waveform pipe: render at 960x540, FFmpeg scales up to 1920x1080
+        res_scale = width / 1920.0
+        
+        # Scale all geometrical parameters by resolution scale factor
         bars_count = w_cfg.barsCount
-        bar_width = int(w_cfg.barWidth * sf)
-        if bar_width < 1:
-            bar_width = 1
+        bar_width = max(1, int(w_cfg.barWidth * res_scale))
         sensitivity = w_cfg.sensitivity
-        max_height = int(w_cfg.maxHeight * sf)
+        max_height = max(1, int(w_cfg.maxHeight * res_scale))
         path_shape = w_cfg.path
-        center_x = int(w_cfg.x * sf)
-        center_y = int(w_cfg.y * sf)
-        wf_width = int(w_cfg.width * sf)
-        wf_height = int(w_cfg.height * sf)
+        center_x = int(w_cfg.x * res_scale)
+        center_y = int(w_cfg.y * res_scale)
+        wf_width = max(1, int(w_cfg.width * res_scale))
+        wf_height = max(1, int(w_cfg.height * res_scale))
         
         # 1. Get the smoothed amplitude of the current frame
         if 0 <= frame_idx < len(amplitudes):
@@ -1378,6 +1458,44 @@ def draw_waveform_frame(
         elif path_shape in ("circle", "square", "hexagon", "triangle", "rectangle"):
             radius = min(wf_width, wf_height) // 2
             direction = -1.0 if is_flipped else 1.0
+            
+            # Fetch or compute geometry cache
+            geom_cache = None
+            if overlay_cache is not None:
+                geom_cache = overlay_cache.get("geometry_cache")
+                
+            if geom_cache is None:
+                geom_cache = []
+                for i in range(bars_count):
+                    angle = (i / bars_count) * 2 * math.pi + (w_cfg.rotation * math.pi / 180.0)
+                    cos_a = math.cos(angle)
+                    sin_a = math.sin(angle)
+                    
+                    if path_shape == "circle":
+                        sx = center_x + radius * cos_a
+                        sy = center_y + radius * sin_a
+                    elif path_shape == "square":
+                        scale = 1.0 / max(abs(cos_a), abs(sin_a)) if max(abs(cos_a), abs(sin_a)) > 0 else 1.0
+                        sx = center_x + radius * cos_a * scale
+                        sy = center_y + radius * sin_a * scale
+                    elif path_shape == "hexagon":
+                        deg_60 = math.pi / 3
+                        segment = math.floor(angle / deg_60)
+                        a_segment = angle - (segment + 0.5) * deg_60
+                        scale = math.cos(deg_60 / 2) / math.cos(a_segment) if math.cos(a_segment) > 0 else 1.0
+                        sx = center_x + radius * cos_a * scale
+                        sy = center_y + radius * sin_a * scale
+                    else:
+                        sx = center_x + radius * cos_a
+                        sy = center_y + radius * sin_a
+                        
+                    dx_const = direction * cos_a
+                    dy_const = direction * sin_a
+                    geom_cache.append((sx, sy, dx_const, dy_const))
+                
+                if overlay_cache is not None:
+                    overlay_cache["geometry_cache"] = geom_cache
+                    
             for i, amp in enumerate(frame_amplitudes):
                 factor = i / (bars_count - 1) if bars_count > 1 else 0.0
                 if w_cfg.gradientEnabled:
@@ -1387,40 +1505,20 @@ def draw_waveform_frame(
                     bar_color = c_line
                     mirror_color = c_fill
 
-                angle = (i / bars_count) * 2 * math.pi + (w_cfg.rotation * math.pi / 180.0)
                 h_bar = int(min(1.2, amp / scale_max) * sensitivity * max_height * 0.95)
                 h_bar = max(4, min(max_height, h_bar))
                 
-                if path_shape == "circle":
-                    sx = center_x + radius * math.cos(angle)
-                    sy = center_y + radius * math.sin(angle)
-                elif path_shape == "square":
-                    cos_a, sin_a = math.cos(angle), math.sin(angle)
-                    scale = 1.0 / max(abs(cos_a), abs(sin_a)) if max(abs(cos_a), abs(sin_a)) > 0 else 1.0
-                    sx = center_x + radius * cos_a * scale
-                    sy = center_y + radius * sin_a * scale
-                elif path_shape == "hexagon":
-                    cos_a, sin_a = math.cos(angle), math.sin(angle)
-                    deg_60 = math.pi / 3
-                    segment = math.floor(angle / deg_60)
-                    a_segment = angle - (segment + 0.5) * deg_60
-                    scale = math.cos(deg_60 / 2) / math.cos(a_segment) if math.cos(a_segment) > 0 else 1.0
-                    sx = center_x + radius * cos_a * scale
-                    sy = center_y + radius * sin_a * scale
-                else:
-                    sx = center_x + radius * math.cos(angle)
-                    sy = center_y + radius * math.sin(angle)
-                    
-                ex = sx + direction * h_bar * math.cos(angle)
-                ey = sy + direction * h_bar * math.sin(angle)
+                sx, sy, dx_const, dy_const = geom_cache[i]
                 
                 if w_cfg.mirror:
-                    isx = sx - direction * (h_bar // 2) * math.cos(angle)
-                    iex = sx + direction * (h_bar // 2) * math.cos(angle)
-                    isy = sy - direction * (h_bar // 2) * math.sin(angle)
-                    iey = sy + direction * (h_bar // 2) * math.sin(angle)
+                    isx = sx - (h_bar / 2) * dx_const
+                    iex = sx + (h_bar / 2) * dx_const
+                    isy = sy - (h_bar / 2) * dy_const
+                    iey = sy + (h_bar / 2) * dy_const
                     draw.line([isx, isy, iex, iey], fill=mirror_color, width=bar_width)
                 else:
+                    ex = sx + h_bar * dx_const
+                    ey = sy + h_bar * dy_const
                     draw.line([sx, sy, ex, ey], fill=bar_color, width=bar_width)
 
         elif path_shape == "custom":
@@ -1445,7 +1543,7 @@ def draw_waveform_frame(
                 h_bar = max(4, min(max_height, h_bar))
                 
                 lx = start_x_local + i * step
-                ly = int(20.0 * sf) * math.sin((i / bars_count) * 4.0 * math.pi + t_val * 1.8)
+                ly = int(20.0 * res_scale) * math.sin((i / bars_count) * 4.0 * math.pi + t_val * 1.8)
                 dy = 1.0 if is_flipped else -1.0
                 
                 if w_cfg.mirror:
@@ -1708,6 +1806,10 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
         res_w, res_h = map(int, res_str.split("x"))
     except Exception:
         res_w, res_h = 1920, 1080
+    
+    # Half-resolution waveform pipe: render at 50% then FFmpeg scales up (3-5x speedup)
+    wave_w = (res_w // 4) * 2  # Force even dimensions for yuv420p compatibility
+    wave_h = (res_h // 4) * 2
         
     overlay_img_objs = {}
     active_overlay_by_frame = []
@@ -1826,8 +1928,8 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
     audio_index = input_counter
     input_counter += 1
     
-    # Waveform raw RGBA video pipe stream
-    ffmpeg_inputs += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{res_w}x{res_h}", "-r", str(fps), "-i", "-"]
+    # Waveform raw RGBA video pipe stream (half-resolution for performance)
+    ffmpeg_inputs += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{wave_w}x{wave_h}", "-r", str(fps), "-i", "-"]
     wave_index = input_counter
     input_counter += 1
     
@@ -1959,7 +2061,11 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
         
     # Apply background blur or sharpen
     if blur_radius > 0:
-        filter_parts.append(f"[bg_raw_combined]boxblur=luma_radius={blur_radius}:luma_power=3[bg_combined]")
+        # Fast blur trick: downscale to 50%, blur, upscale back to 100%
+        down_w = (res_w // 4) * 2
+        down_h = (res_h // 4) * 2
+        scaled_radius = max(1, int(blur_radius * (down_w / res_w)))
+        filter_parts.append(f"[bg_raw_combined]scale={down_w}:{down_h},boxblur=luma_radius={scaled_radius}:luma_power=3,scale={res_w}:{res_h}[bg_combined]")
     else:
         filter_parts.append(f"[bg_raw_combined]unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=0.25[bg_combined]")
         
@@ -1969,8 +2075,9 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
     else:
         filter_parts.append(f"[bg_combined]null[bg_scaled]")
     
-    # 2 & 3. Overlay Waveform (which already contains pre-composited, bouncing image overlays from Pillow!)
-    filter_parts.append(f"[bg_scaled][{wave_index}:v]overlay=0:0[v_wave]")
+    # 2 & 3. Overlay Waveform (scale up from half-resolution pipe, then composite)
+    filter_parts.append(f"[{wave_index}:v]scale={res_w}:{res_h}:flags=bilinear[wave_scaled]")
+    filter_parts.append(f"[bg_scaled][wave_scaled]overlay=0:0[v_wave]")
     current_v_label = "[v_wave]"
         
     # 4. Overlay Camera Frame HUD
@@ -2049,16 +2156,36 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
     
     # Determine video encoder
     has_nvenc = False
+    has_qsv = False
+    has_amf = False
     try:
         chk = subprocess.run(["ffmpeg", "-encoders"], capture_output=True, text=True)
-        if "h264_nvenc" in chk.stdout:
+        encoders_out = chk.stdout
+        if "h264_nvenc" in encoders_out:
             has_nvenc = True
+        if "h264_qsv" in encoders_out:
+            has_qsv = True
+        if "h264_amf" in encoders_out:
+            has_amf = True
     except Exception:
         pass
         
     encoder = "libx264"
-    if config.render.encoder == "h264_nvenc" or (config.render.encoder == "auto" and has_nvenc):
+    req_encoder = getattr(config.render, 'encoder', 'auto')
+    if req_encoder == "h264_nvenc" and has_nvenc:
         encoder = "h264_nvenc"
+    elif req_encoder == "h264_qsv" and has_qsv:
+        encoder = "h264_qsv"
+    elif req_encoder == "h264_amf" and has_amf:
+        encoder = "h264_amf"
+    elif req_encoder == "auto":
+        # Order of preference for GPU encoding
+        if has_nvenc:
+            encoder = "h264_nvenc"
+        elif has_qsv:
+            encoder = "h264_qsv"
+        elif has_amf:
+            encoder = "h264_amf"
         
     # Build complete FFmpeg process call
     output_filename = config.media.outputFilename
@@ -2075,6 +2202,15 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
             "-b:v", bitrate,
             "-preset", "p5",       # Pristine quality preset
             "-profile:v", "high"
+        ]
+    elif encoder == "h264_qsv":
+        quality_params += [
+            "-b:v", bitrate,
+            "-preset", "balanced"
+        ]
+    elif encoder == "h264_amf":
+        quality_params += [
+            "-b:v", bitrate
         ]
     else:
         quality_params += [
@@ -2159,31 +2295,98 @@ def _render_video_impl(config: RenderConfig, progress_callback: Callable[[int, s
     # BƯỚC 8: Chạy luồng sinh sóng âm frame-by-frame ghi vào pipe stdin (Truyền thêm bộ đệm ảnh phủ giật nảy)
     # ----------------------------------------------------
     total_frames = int(voice_duration * fps)
-    progress_callback(80, f"Đang tiến hành vẽ {total_frames} khung hình sóng âm trực tiếp...")
     
-    try:
-        for f_idx in range(total_frames):
-            frame_bytes = draw_waveform_frame(
-                res_w, res_h, amplitudes, f_idx, config,
-                overlay_img_objs=overlay_img_objs,
-                active_overlay_by_frame=active_overlay_by_frame,
-                bounce_scales=bounce_scales
-            )
-            proc.stdin.write(frame_bytes)
-            proc.stdin.flush()
-            
-            # Update progress dynamically every 100 frames to show real-time activity
-            if f_idx % 100 == 0 or f_idx == total_frames - 1:
-                pct_draw = 80 + int((f_idx / total_frames) * 10)
-                progress_callback(pct_draw, f"Đang tiến hành dựng sóng âm: {f_idx}/{total_frames} khung hình ({int(f_idx/total_frames*100)}%)...")
-    except (BrokenPipeError, OSError):
-        # Stdin pipe broken (FFmpeg finished or crashed prematurely)
-        pass
-    finally:
+    # Determine if overlays are complex enough to justify multiprocessing overhead
+    has_heavy_overlays = False
+    if isinstance(overlay_img_objs, dict) and overlay_img_objs:
+        has_heavy_overlays = True
+    elif isinstance(overlay_img_objs, list) and overlay_img_objs:
+        has_heavy_overlays = True
+    
+    use_multiprocessing = has_heavy_overlays  # Pool only pays off for heavy per-frame work
+    
+    if use_multiprocessing:
+        progress_callback(80, f"Đang tiến hành vẽ {total_frames} khung hình sóng âm tối ưu ({wave_w}x{wave_h}, multi-process)...")
+        
+        # Serialize overlay images for cross-process transfer (PIL Images are not picklable)
+        overlay_serialized = None
+        if isinstance(overlay_img_objs, dict):
+            overlay_serialized = {k: (v.tobytes(), v.size, v.mode) for k, v in overlay_img_objs.items()}
+        elif isinstance(overlay_img_objs, list) and overlay_img_objs:
+            overlay_serialized = [(v.tobytes(), v.size, v.mode) for v in overlay_img_objs]
+        else:
+            overlay_serialized = overlay_img_objs
+        
+        config_dict = config.model_dump()
+        
+        # Adaptive worker count based on RAM mode
+        low_ram = getattr(config.render, 'lowRamMode', False)
+        num_workers = min(2 if low_ram else (os.cpu_count() or 4), os.cpu_count() or 4)
+        num_workers = max(2, num_workers)  # At least 2 workers for parallelism
+        imap_chunksize = max(4, num_workers * 2)  # Batch tasks to reduce IPC overhead
+        
+        pool = None
         try:
-            proc.stdin.close()
-        except Exception:
+            # Create pool ONCE and reuse for all frames (eliminates per-chunk pool overhead)
+            pool = multiprocessing.Pool(
+                processes=num_workers,
+                initializer=_init_waveform_worker,
+                initargs=(overlay_serialized, config_dict, amplitudes,
+                          active_overlay_by_frame, bounce_scales, (wave_w, wave_h))
+            )
+            
+            # Use imap() for memory-efficient ordered iteration (writes frames as they complete)
+            written = 0
+            for frame_bytes in pool.imap(_draw_frame_in_pool, range(total_frames), chunksize=imap_chunksize):
+                proc.stdin.write(frame_bytes)
+                written += 1
+                # Flush and report progress every 100 frames
+                if written % 100 == 0 or written == total_frames:
+                    proc.stdin.flush()
+                    pct_draw = 80 + int((written / total_frames) * 10)
+                    progress_callback(pct_draw, f"Đang dựng sóng âm: {written}/{total_frames} khung hình ({int(written/total_frames*100)}%)...")
+            
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            # Stdin pipe broken (FFmpeg finished or crashed prematurely)
             pass
+        finally:
+            if pool:
+                pool.terminate()
+                pool.join()
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+    else:
+        # Fast sequential path for lightweight frames (waveform-only, no overlays)
+        # Avoids multiprocessing IPC overhead (~2MB serialized per frame)
+        progress_callback(80, f"Đang tiến hành vẽ {total_frames} khung hình sóng âm tối ưu ({wave_w}x{wave_h})...")
+        
+        overlay_cache = {}
+        try:
+            for f_idx in range(total_frames):
+                frame_bytes = draw_waveform_frame(
+                    wave_w, wave_h, amplitudes, f_idx, config,
+                    overlay_img_objs=overlay_img_objs,
+                    active_overlay_by_frame=active_overlay_by_frame,
+                    bounce_scales=bounce_scales,
+                    overlay_cache=overlay_cache
+                )
+                proc.stdin.write(frame_bytes)
+                # Flush and report progress every 100 frames
+                if (f_idx + 1) % 100 == 0 or f_idx == total_frames - 1:
+                    proc.stdin.flush()
+                    pct_draw = 80 + int(((f_idx + 1) / total_frames) * 10)
+                    progress_callback(pct_draw, f"Đang dựng sóng âm: {f_idx + 1}/{total_frames} khung hình ({int((f_idx + 1)/total_frames*100)}%)...")
+        except (BrokenPipeError, OSError):
+            # Stdin pipe broken (FFmpeg finished or crashed prematurely)
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
             
     # Wait for completion
     proc.wait()
